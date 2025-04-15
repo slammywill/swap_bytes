@@ -13,60 +13,32 @@ use std::{error::Error, time::Duration};
 use libp2p::{
     gossipsub, mdns, noise,
     swarm::{NetworkBehaviour, SwarmEvent},
-    tcp, yamux,
+    tcp, yamux, Swarm,
 };
 
 #[tokio::main]
 async fn main() -> color_eyre::Result<()> {
     color_eyre::install()?;
 
-    let mut swarm = libp2p::SwarmBuilder::with_new_identity()
-        .with_tokio()
-        .with_tcp(
-            tcp::Config::default(),
-            noise::Config::new,
-            yamux::Config::default,
-        )?
-        .with_quic()
-        .with_behaviour(|key| {
-            Ok(ChatBehaviour {
-                mdns: mdns::tokio::Behaviour::new(
-                    mdns::Config::default(),
-                    key.public().to_peer_id(),
-                )?,
-                gossipsub: gossipsub::Behaviour::new(
-                    gossipsub::MessageAuthenticity::Signed(key.clone()),
-                    gossipsub::Config::default(),
-                )?,
-            })
-        })?
-        .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(Duration::from_secs(60)))
-        .build();
-
-    // create a new topic called "chat"
-    let topic = gossipsub::IdentTopic::new("chat");
-
-    // use the gossipsub behaviour to subscribe to "chat"
-    swarm.behaviour_mut().gossipsub.subscribe(&topic)?;
-
-    swarm.listen_on("/ip4/0.0.0.0/udp/0/quic-v1".parse()?)?;
-    swarm.listen_on("/ip4/0.0.0.0/tcp/0".parse()?)?;
     let terminal = ratatui::init();
     let result = App::new().run(terminal).await;
     ratatui::restore();
     result
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct App {
     /// Is the application running?
     running: bool,
     // Event stream.
     event_stream: EventStream,
+    input: String,
+    messages: Vec<String>,
+    topic: gossipsub::IdentTopic,
 }
 
 #[derive(NetworkBehaviour)]
-struct ChatBehaviour {
+pub struct ChatBehaviour {
     mdns: mdns::tokio::Behaviour,
     gossipsub: gossipsub::Behaviour,
 }
@@ -74,15 +46,49 @@ struct ChatBehaviour {
 impl App {
     /// Construct a new instance of [`App`].
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            running: true,
+            event_stream: EventStream::new(),
+            input: String::new(),
+            messages: vec![],
+            topic: gossipsub::IdentTopic::new("chat"),
+        }
     }
 
     /// Run the application's main loop.
     pub async fn run(mut self, mut terminal: DefaultTerminal) -> Result<()> {
+        let mut swarm = libp2p::SwarmBuilder::with_new_identity()
+            .with_tokio()
+            .with_tcp(
+                tcp::Config::default(),
+                noise::Config::new,
+                yamux::Config::default,
+            )?
+            .with_quic()
+            .with_behaviour(|key| {
+                Ok(ChatBehaviour {
+                    mdns: mdns::tokio::Behaviour::new(
+                        mdns::Config::default(),
+                        key.public().to_peer_id(),
+                    )?,
+                    gossipsub: gossipsub::Behaviour::new(
+                        gossipsub::MessageAuthenticity::Signed(key.clone()),
+                        gossipsub::Config::default(),
+                    )?,
+                })
+            })?
+            .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(Duration::from_secs(60)))
+            .build();
+
+        // use the gossipsub behaviour to subscribe to "chat"
+        swarm.behaviour_mut().gossipsub.subscribe(&self.topic)?;
+
+        swarm.listen_on("/ip4/0.0.0.0/udp/0/quic-v1".parse()?)?;
+        swarm.listen_on("/ip4/0.0.0.0/tcp/0".parse()?)?;
         self.running = true;
         while self.running {
             terminal.draw(|frame| self.draw(frame))?;
-            self.handle_crossterm_events().await?;
+            self.handle_events(&mut swarm).await?;
         }
         Ok(())
     }
@@ -93,49 +99,105 @@ impl App {
     /// - <https://docs.rs/ratatui/latest/ratatui/widgets/index.html>
     /// - <https://github.com/ratatui/ratatui/tree/master/examples>
     fn draw(&mut self, frame: &mut Frame) {
-        let title = Line::from("SwapBytes").bold().blue().centered();
-        let text = "Welcome to SwapBytes!\n\n
-Share files with your friends.\n\n
-Press `Esc`, `Ctrl-C` or `q` to stop running.";
-        frame.render_widget(
-            Paragraph::new(text)
-                .block(Block::bordered().title(title))
-                .centered(),
-            frame.area(),
-        )
+        let chunks = ratatui::layout::Layout::default()
+            .direction(ratatui::layout::Direction::Vertical)
+            .margin(2)
+            .constraints([
+                ratatui::layout::Constraint::Min(1),
+                ratatui::layout::Constraint::Length(3),
+            ])
+            .split(frame.area());
+
+        let message_lines = self
+            .messages
+            .iter()
+            .map(|m| Line::from(m.clone()))
+            .collect::<Vec<_>>();
+        frame.render_widget(Paragraph::new(message_lines), chunks[0]);
+
+        let input = Paragraph::new(self.input.as_str()).block(Block::bordered().title("Input"));
+        frame.render_widget(input, chunks[1]);
     }
 
-    /// Reads the crossterm events and updates the state of [`App`].
-    async fn handle_crossterm_events(&mut self) -> Result<()> {
+    pub async fn handle_events(
+        &mut self,
+        swarm: &mut Swarm<ChatBehaviour>, // pass in swarm
+    ) -> Result<()> {
+        let from_event_stream = self.event_stream.next().fuse();
+
         tokio::select! {
-            event = self.event_stream.next().fuse() => {
-                match event {
-                    Some(Ok(evt)) => {
-                        match evt {
-                            Event::Key(key)
-                                if key.kind == KeyEventKind::Press
-                                    => self.on_key_event(key),
-                            Event::Mouse(_) => {}
-                            Event::Resize(_, _) => {}
-                            _ => {}
+            event = from_event_stream => {
+                if let Some(Ok(evt)) = event {
+                    if let Event::Key(key) = evt {
+                        if key.kind == KeyEventKind::Press {
+                            self.on_key_event(key, swarm);
                         }
+                    }
+                }
+            }
+
+            swarm_event = swarm.select_next_some() => {
+                match swarm_event {
+                    SwarmEvent::NewListenAddr { address, .. } => self.messages.push(format!("Your node is listening on {address}")),
+
+                    SwarmEvent::Behaviour(ChatBehaviourEvent::Mdns(mdns::Event::Discovered(list))) => {
+                        for (peer_id, multiaddr) in list {
+                            self.messages.push(format!("New peer discovered: {peer_id}, listening on {multiaddr}"));
+                            swarm.behaviour_mut().gossipsub.add_explicit_peer(&peer_id);
+                        }
+                    }
+
+                    SwarmEvent::Behaviour(ChatBehaviourEvent::Mdns(mdns::Event::Expired(list))) => {
+                        for (peer_id, multiaddr) in list {
+                            self.messages.push(format!("Peer has expired: {peer_id}, listening on {multiaddr}"));
+                            swarm.behaviour_mut().gossipsub.remove_explicit_peer(&peer_id);
+                        }
+                    }
+
+                    SwarmEvent::Behaviour(ChatBehaviourEvent::Gossipsub(gossipsub::Event::Message { message, .. })) => {
+                        let msg = String::from_utf8_lossy(&message.data).to_string();
+                        self.messages.push(format!("Peer: {msg}"));
                     }
                     _ => {}
                 }
             }
+
             _ = tokio::time::sleep(tokio::time::Duration::from_millis(100)) => {
-                // Sleep for a short duration to avoid busy waiting.
+                // Prevent busy waiting
             }
         }
+
         Ok(())
     }
 
-    /// Handles the key events and updates the state of [`App`].
-    fn on_key_event(&mut self, key: KeyEvent) {
+    fn on_key_event(&mut self, key: KeyEvent, swarm: &mut Swarm<ChatBehaviour>) {
         match (key.modifiers, key.code) {
             (_, KeyCode::Esc | KeyCode::Char('q'))
             | (KeyModifiers::CONTROL, KeyCode::Char('c') | KeyCode::Char('C')) => self.quit(),
-            // Add other key handlers here.
+
+            (_, KeyCode::Enter) => {
+                if !self.input.trim().is_empty() {
+                    let message = self.input.drain(..).collect::<String>();
+                    self.messages.push(format!("You: {}", message));
+
+                    if let Err(err) = swarm
+                        .behaviour_mut()
+                        .gossipsub
+                        .publish(self.topic.clone(), message.as_bytes())
+                    {
+                        self.messages.push(format!("PUBLISH ERROR: {}", err));
+                    }
+                }
+            }
+
+            (_, KeyCode::Backspace) => {
+                self.input.pop();
+            }
+
+            (_, KeyCode::Char(c)) => {
+                self.input.push(c);
+            }
+
             _ => {}
         }
     }
@@ -145,6 +207,3 @@ Press `Esc`, `Ctrl-C` or `q` to stop running.";
         self.running = false;
     }
 }
-
-
-
