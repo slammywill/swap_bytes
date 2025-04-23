@@ -1,4 +1,4 @@
-use crate::message::ChatMessage;
+use crate::chat::{ChatMessage, ChatRoom};
 use crate::network::build_swarm;
 use crate::{behaviour::ChatBehaviour, network::handle_events};
 use color_eyre::Result;
@@ -16,25 +16,34 @@ pub struct App {
     pub running: bool,
     pub event_stream: EventStream,
     pub input: String,
-    pub messages: Vec<String>,
-    pub topic: gossipsub::IdentTopic,
     pub username: Option<String>,
+    pub chatrooms: Vec<ChatRoom>,
+    pub current_room_index: usize,
 }
 
 impl App {
     pub fn new() -> Self {
+        let default_room = ChatRoom::new("Public");
         Self {
             running: true,
             event_stream: EventStream::new(),
             input: String::new(),
-            messages: vec![],
-            topic: gossipsub::IdentTopic::new("chat"),
+            chatrooms: vec![default_room],
+            current_room_index: 0,
             username: None,
         }
     }
 
+    pub fn current_room(&self) -> &ChatRoom {
+        &self.chatrooms[self.current_room_index]
+    }
+
+    pub fn current_room_mut(&mut self) -> &mut ChatRoom {
+        &mut self.chatrooms[self.current_room_index]
+    }
+
     pub async fn run(mut self, mut terminal: DefaultTerminal) -> Result<()> {
-        let mut swarm = build_swarm(&self.topic)?;
+        let mut swarm = build_swarm(&self.current_room().topic)?;
         self.running = true;
 
         while self.running {
@@ -47,21 +56,21 @@ impl App {
     pub fn on_key_event(&mut self, key: KeyEvent, swarm: &mut Swarm<ChatBehaviour>) {
         match (key.modifiers, key.code) {
             (_, KeyCode::Enter) => {
+                let mut username = String::from("User");
                 // Sets the user's username if they do not have one
                 if self.username.is_none() {
                     if !self.input.trim().is_empty() {
                         self.username = Some(self.input.drain(..).collect::<String>());
-                        self.messages
-                            .push(format!("Welcome, {}!", self.username.as_ref().unwrap()));
+                        username = self.username.clone().unwrap_or_else(|| "User".to_string());
+                        self.current_room_mut()
+                            .print_message(format!("Welcome, {}!", username));
                     }
+
                 // Sends a message
                 } else if !self.input.trim().is_empty() {
                     let content = self.input.drain(..).collect::<String>();
-                    let username = self.username.clone().unwrap_or_else(|| "User".to_string());
-
-                    // Sends message to other users
                     let msg = ChatMessage { username, content };
-                    self.send_message(msg, swarm);
+                    self.current_room_mut().send_message(msg, swarm);
                 }
             }
 
@@ -78,28 +87,6 @@ impl App {
             }
 
             _ => {}
-        }
-    }
-
-    pub fn send_message(&mut self, msg: ChatMessage, swarm: &mut Swarm<ChatBehaviour>) {
-        // Prints to personal terminal
-        self.messages
-            .push(format!("{}: {}", msg.username, msg.content));
-
-        // Send message to other users
-        match serde_cbor::to_vec(&msg) {
-            Ok(encoded) => {
-                if let Err(err) = swarm
-                    .behaviour_mut()
-                    .gossipsub
-                    .publish(self.topic.clone(), encoded)
-                {
-                    self.messages.push(format!("PUBLISH ERROR: {}", err));
-                }
-            }
-            Err(err) => {
-                self.messages.push(format!("CBOR ENCODE ERROR: {}", err));
-            }
         }
     }
 
@@ -124,7 +111,7 @@ impl App {
             return;
         }
 
-        // Split horizontally: left for chat+input, right for sidebar
+        // Split horizontally: left for chat+input, right for chatrooms
         let horizontal_chunks = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Percentage(75), Percentage(25)])
@@ -137,13 +124,15 @@ impl App {
             .split(horizontal_chunks[0]);
 
         // Chat area
-        let scroll = if self.messages.len() as u16 + 2 > left_column_chunks[0].height {
-            self.messages.len() as u16 + 2 - left_column_chunks[0].height
+        let scroll = if self.current_room().messages.len() as u16 + 2 > left_column_chunks[0].height
+        {
+            self.current_room().messages.len() as u16 + 2 - left_column_chunks[0].height
         } else {
             0
         };
 
         let message_lines = self
+            .current_room()
             .messages
             .iter()
             .map(|m| Line::from(m.clone()))

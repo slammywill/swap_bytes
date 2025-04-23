@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use crate::behaviour::ChatBehaviour;
-use crate::message::ChatMessage;
+use crate::chat::ChatMessage;
 use crate::App;
 use color_eyre::Result;
 use crossterm::event::{Event, KeyEventKind};
@@ -54,19 +54,19 @@ pub async fn handle_events(app: &mut App, swarm: &mut Swarm<ChatBehaviour>) -> R
         swarm_event = swarm.select_next_some() => {
             match swarm_event {
                 SwarmEvent::NewListenAddr { address, .. } => {
-                    app.messages.push(format!("Your node is listening on {address}"));
+                    app.current_room_mut().print_message(format!("Your node is listening on {address}"));
                 }
 
                 SwarmEvent::Behaviour(crate::behaviour::ChatBehaviourEvent::Mdns(mdns::Event::Discovered(list))) => {
                     for (peer_id, addr) in list {
-                        app.messages.push(format!("Discovered peer {peer_id} at {addr}"));
+                        app.current_room_mut().print_message(format!("Discovered peer {peer_id} at {addr}"));
                         swarm.behaviour_mut().gossipsub.add_explicit_peer(&peer_id);
                     }
                 }
 
                 SwarmEvent::Behaviour(crate::behaviour::ChatBehaviourEvent::Mdns(mdns::Event::Expired(list))) => {
                     for (peer_id, addr) in list {
-                        app.messages.push(format!("Expired peer {peer_id} at {addr}"));
+                        app.current_room_mut().print_message(format!("Expired peer {peer_id} at {addr}"));
                         swarm.behaviour_mut().gossipsub.remove_explicit_peer(&peer_id);
                     }
                 }
@@ -76,10 +76,10 @@ pub async fn handle_events(app: &mut App, swarm: &mut Swarm<ChatBehaviour>) -> R
                 )) => {
                 match serde_cbor::from_slice::<ChatMessage>(&message.data) {
                         Ok(chat_msg) => {
-                            app.messages.push(format!("{}: {}", chat_msg.username, chat_msg.content));
+                            app.current_room_mut().print_message(format!("{}: {}", chat_msg.username, chat_msg.content));
                         }
                         Err(err) => {
-                            app.messages.push(format!("CBOR DECODE ERROR: {err}"));
+                            app.current_room_mut().print_message(format!("CBOR DECODE ERROR: {err}"));
                         }
                     }
                 }

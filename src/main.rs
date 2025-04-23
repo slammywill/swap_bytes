@@ -1,5 +1,5 @@
 mod app;
-mod message;
+mod chat;
 mod behaviour;
 mod network;
 
