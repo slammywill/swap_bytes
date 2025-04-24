@@ -6,6 +6,7 @@ use crate::{behaviour::ChatBehaviour, chat::ChatRoom};
 use color_eyre::Result;
 use crossterm::event::{Event, KeyEventKind};
 use futures::{FutureExt, StreamExt};
+use libp2p::request_response::ProtocolSupport;
 use libp2p::{
     gossipsub,
     kad::{self, store::MemoryStore, Mode},
@@ -13,6 +14,7 @@ use libp2p::{
     swarm::SwarmEvent,
     tcp, yamux, Swarm, SwarmBuilder,
 };
+use libp2p::{request_response, StreamProtocol};
 
 pub fn build_swarm(topic: &gossipsub::IdentTopic) -> Result<Swarm<ChatBehaviour>> {
     let mut swarm = SwarmBuilder::with_new_identity()
@@ -32,6 +34,13 @@ pub fn build_swarm(topic: &gossipsub::IdentTopic) -> Result<Swarm<ChatBehaviour>
                     gossipsub::Config::default(),
                 )?,
                 kademlia: kad::Behaviour::new(peer_id, MemoryStore::new(peer_id)),
+                request_response: request_response::cbor::Behaviour::new(
+                    [(
+                        StreamProtocol::new("/file-exchange/1"),
+                        ProtocolSupport::Full,
+                    )],
+                    request_response::Config::default(),
+                ),
             })
         })?
         .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(Duration::from_secs(60)))
@@ -104,25 +113,43 @@ pub async fn handle_events(app: &mut App, swarm: &mut Swarm<ChatBehaviour>) -> R
                                 ..
                             }),
                         )) => {
-                            match serde_cbor::from_slice::<String>(&value) {
-                                Ok(room_name) => {
-                                    if let Some(index) = app.chatrooms.iter().position(|r| r.name == room_name) {
-                                        if app.current_room_index != index {
-                                            app.current_room_index = index;
-                                            app.current_room_mut().print_message(format!("Joined chatroom \"{}\"", room_name));
+                            let key_str = std::str::from_utf8(key.as_ref()).unwrap();
+
+                            match key_str {
+                                k if k.starts_with("room:") => {
+                                    match serde_cbor::from_slice::<String>(&value) {
+                                        Ok(room_name) => {
+                                            // Only change once as each query result will trigger this section
+                                            if let Some(index) = app.chatrooms.iter().position(|r| r.name == room_name) {
+                                                if app.current_room_index != index {
+                                                    app.current_room_index = index;
+                                                    app.current_room_mut().print_message(format!("Joined chatroom \"{}\"", room_name));
+                                                }
+                                            } else {
+                                                let new_room = ChatRoom::new(&room_name);
+                                                swarm.behaviour_mut().gossipsub.subscribe(&new_room.topic).ok();
+                                                app.chatrooms.push(new_room);
+                                                app.current_room_index = app.chatrooms.len() - 1;
+                                                app.current_room_mut().print_message(format!("Joined chatroom \"{}\"", room_name));
+                                            }
                                         }
-                                    } else {
-                                        let new_room = ChatRoom::new(&room_name);
-                                        swarm.behaviour_mut().gossipsub.subscribe(&new_room.topic).ok();
-                                        app.chatrooms.push(new_room);
-                                        app.current_room_index = app.chatrooms.len() - 1;
-                                        app.current_room_mut().print_message(format!("Joined chatroom \"{}\"", room_name));
+                                        Err(err) => {
+                                            app.current_room_mut().print_message(format!("DHT DECODE ERROR: {err}"));
+                                        }
                                     }
                                 }
-                                Err(err) => {
-                                    app.current_room_mut().print_message(format!("DHT DECODE ERROR: {err}"));
+                                k if k.starts_with("id:") => {
+                                    match serde_cbor::from_slice::<String>(&value) {
+                                        Ok(id) => {
+                                        }
+                                        Err(err) => {
+                                            app.current_room_mut().print_message(format!("DHT DECODE ERROR: {err}"));
+                                        }
+                                    }
                                 }
+                                _ => {}
                             }
+
                         }
 
                         kad::QueryResult::GetRecord(Err(kad::GetRecordError::NotFound { key, .. })) => {

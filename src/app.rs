@@ -43,6 +43,33 @@ impl App {
         &mut self.chatrooms[self.current_room_index]
     }
 
+    pub fn set_username(&mut self, swarm: &mut Swarm<ChatBehaviour>) {
+        if !self.input.trim().is_empty() {
+            self.username = Some(self.input.drain(..).collect::<String>().trim().to_string());
+            let username = self.username.clone().unwrap_or_else(|| "User".to_string());
+            self.current_room_mut()
+                .print_message(format!("Welcome, {}!", username));
+
+            let key = RecordKey::new(&format!("id:{}", swarm.local_peer_id()));
+            let value = serde_cbor::to_vec(&username).unwrap();
+            let record = Record {
+                key,
+                value,
+                publisher: None,
+                expires: None,
+            };
+
+            if let Err(e) = swarm
+                .behaviour_mut()
+                .kademlia
+                .put_record(record, libp2p::kad::Quorum::One)
+            {
+                self.current_room_mut()
+                    .print_message(format!("Failed to publish username to DHT: {e}"));
+            }
+        }
+    }
+
     pub fn join_room(&mut self, room: String, swarm: &mut Swarm<ChatBehaviour>) {
         if let Some(room_index) = self.chatrooms.iter().position(|r| r.name == room) {
             self.current_room_index = room_index;
@@ -109,13 +136,7 @@ impl App {
             (_, KeyCode::Enter) => {
                 // Sets the user's username if they do not have one
                 if self.username.is_none() {
-                    if !self.input.trim().is_empty() {
-                        self.username =
-                            Some(self.input.drain(..).collect::<String>().trim().to_string());
-                        let username = self.username.clone().unwrap_or_else(|| "User".to_string());
-                        self.current_room_mut()
-                            .print_message(format!("Welcome, {}!", username));
-                    }
+                    self.set_username(swarm);
                 } else if !self.input.trim().is_empty() {
                     let username = self.username.clone().unwrap_or_else(|| "User".to_string());
 
