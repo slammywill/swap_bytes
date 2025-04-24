@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::behaviour::ChatBehaviour;
 
+/// Represents a chatroom
 pub struct ChatRoom {
     pub name: String,
     pub topic: IdentTopic,
@@ -10,6 +11,7 @@ pub struct ChatRoom {
 }
 
 impl ChatRoom {
+    /// Creates a new chatroom
     pub fn new(name: &str) -> Self {
         Self {
             name: name.to_string(),

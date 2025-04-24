@@ -7,6 +7,7 @@ use libp2p::{
     swarm::NetworkBehaviour,
 };
 
+/// The network behaviours required for the app
 #[derive(NetworkBehaviour)]
 pub struct ChatBehaviour {
     pub mdns: mdns::tokio::Behaviour,

@@ -13,6 +13,7 @@ use ratatui::{
     DefaultTerminal, Frame,
 };
 
+/// The App class that handles the running of the program
 pub struct App {
     pub running: bool,
     pub event_stream: EventStream,
@@ -23,6 +24,7 @@ pub struct App {
 }
 
 impl App {
+    /// Creates a new App instance
     pub fn new() -> Self {
         let default_room = ChatRoom::new("Public");
         Self {
@@ -35,10 +37,12 @@ impl App {
         }
     }
 
+    /// Returns a reference to the current chatroom
     pub fn current_room(&self) -> &ChatRoom {
         &self.chatrooms[self.current_room_index]
     }
 
+    /// Returns a mutable reference to the current chatroom
     pub fn current_room_mut(&mut self) -> &mut ChatRoom {
         &mut self.chatrooms[self.current_room_index]
     }
@@ -79,6 +83,8 @@ impl App {
         }
     }
 
+    /// Takes in a chatroom name and swaps the current room to this room if the client has
+    /// it stored, otherwise makes a request to the DHT for the room.
     pub fn join_room(&mut self, room: String, swarm: &mut Swarm<ChatBehaviour>) {
         if let Some(room_index) = self.chatrooms.iter().position(|r| r.name == room) {
             self.current_room_index = room_index;
@@ -88,6 +94,8 @@ impl App {
         }
     }
 
+    /// Creates a new room locally and joins the room. Creates a new record of the chatroom
+    /// and puts it in the DHT
     pub fn create_room(&mut self, room: String, swarm: &mut Swarm<ChatBehaviour>) {
         if self.chatrooms.iter().any(|r| r.name == room) {
             self.current_room_mut().log(format!(
@@ -148,6 +156,7 @@ impl App {
         Ok(())
     }
 
+    /// Handles user key inputs.
     pub fn on_key_event(&mut self, key: KeyEvent, swarm: &mut Swarm<ChatBehaviour>) {
         match (key.modifiers, key.code) {
             (_, KeyCode::Enter) => {
@@ -212,6 +221,44 @@ impl App {
         }
     }
 
+    /// Handles commands that the user submits.
+    pub fn handle_command(&mut self, swarm: &mut Swarm<ChatBehaviour>) {
+        // Sets the user's username if they do not have one
+        if self.username.is_none() {
+            self.set_username(swarm);
+        } else if !self.input.trim().is_empty() {
+            let username = self.username.clone().unwrap_or_else(|| "User".to_string());
+
+            // Create a new chatroom
+            if self.input.starts_with("/create ") {
+                let room_name = self
+                    .input
+                    .drain(..)
+                    .collect::<String>()
+                    .trim_start_matches("/create ")
+                    .to_string();
+                self.create_room(room_name, swarm);
+            }
+            // Join a chatroom
+            else if self.input.starts_with("/join ") {
+                let room_name = self
+                    .input
+                    .drain(..)
+                    .collect::<String>()
+                    .trim_start_matches("/join ")
+                    .to_string();
+                self.join_room(room_name, swarm);
+            }
+            // Sends a message
+            else {
+                let content = self.input.drain(..).collect::<String>().trim().to_string();
+                let msg = ChatMessage { username, content };
+                self.current_room_mut().send_message(msg, swarm);
+            }
+        }
+    }
+
+    /// Draws the program UI.
     pub fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
 
@@ -315,6 +362,7 @@ impl App {
         frame.render_widget(rooms, horizontal_chunks[1]);
     }
 
+    /// Stops the application
     pub fn quit(&mut self) {
         self.running = false;
     }
