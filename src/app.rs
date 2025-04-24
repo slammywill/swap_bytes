@@ -4,7 +4,7 @@ use crate::{behaviour::ChatBehaviour, network::handle_events};
 use color_eyre::Result;
 use crossterm::event::{EventStream, KeyCode, KeyEvent, KeyModifiers};
 use libp2p::kad::{Record, RecordKey};
-use libp2p::Swarm;
+use libp2p::{PeerId, Swarm};
 use ratatui::{
     layout::{Constraint::*, Direction, Layout},
     style::{Color, Style},
@@ -43,15 +43,24 @@ impl App {
         &mut self.chatrooms[self.current_room_index]
     }
 
+    pub fn generate_discriminator(&self, peer_id: &PeerId) -> String {
+        let peer_str = peer_id.to_base58();
+        let len = peer_str.len();
+        peer_str[(len - 4)..].to_string()
+    }
+
     pub fn set_username(&mut self, swarm: &mut Swarm<ChatBehaviour>) {
         if !self.input.trim().is_empty() {
-            self.username = Some(self.input.drain(..).collect::<String>().trim().to_string());
-            let username = self.username.clone().unwrap_or_else(|| "User".to_string());
+            let base = self.input.drain(..).collect::<String>().trim().to_string();
+            let discriminator = self.generate_discriminator(swarm.local_peer_id());
+            let full_username = format!("{}#{}", base, discriminator);
+
+            self.username = Some(full_username.clone());
             self.current_room_mut()
-                .print_message(format!("Welcome, {}!", username));
+                .log(format!("Welcome, {}!", full_username));
 
             let key = RecordKey::new(&format!("id:{}", swarm.local_peer_id()));
-            let value = serde_cbor::to_vec(&username).unwrap();
+            let value = serde_cbor::to_vec(&full_username).unwrap();
             let record = Record {
                 key,
                 value,
@@ -65,7 +74,7 @@ impl App {
                 .put_record(record, libp2p::kad::Quorum::One)
             {
                 self.current_room_mut()
-                    .print_message(format!("Failed to publish username to DHT: {e}"));
+                    .log(format!("Failed to publish username to DHT: {e}"));
             }
         }
     }
@@ -81,7 +90,7 @@ impl App {
 
     pub fn create_room(&mut self, room: String, swarm: &mut Swarm<ChatBehaviour>) {
         if self.chatrooms.iter().any(|r| r.name == room) {
-            self.current_room_mut().print_message(format!(
+            self.current_room_mut().log(format!(
                 "Room \"{room}\" already exists. Use \"/join {room}\" to switch to it."
             ));
             return;
@@ -113,11 +122,19 @@ impl App {
             .put_record(record, libp2p::kad::Quorum::One)
         {
             self.current_room_mut()
-                .print_message(format!("Failed to publish room to DHT: {e}"));
+                .log(format!("Failed to publish room to DHT: {e}"));
         } else {
-            self.current_room_mut()
-                .print_message("Room published to DHT!".into());
+            self.current_room_mut().log("Room published to DHT!".into());
         }
+    }
+
+    pub fn share_file(&mut self, args: Vec<String>, swarm: &mut Swarm<ChatBehaviour>) {
+        if args.len() != 2 {
+            self.current_room_mut().log("Command must be in format \"/share <username> <filename>\"".into());
+            return
+        }
+        // Check for username
+        // Send file
     }
 
     pub async fn run(mut self, mut terminal: DefaultTerminal) -> Result<()> {
@@ -159,6 +176,16 @@ impl App {
                             .trim_start_matches("/join ")
                             .to_string();
                         self.join_room(room_name, swarm);
+                    } else if self.input.starts_with("/share ") {
+                        let args = self
+                            .input
+                            .drain(..)
+                            .collect::<String>()
+                            .trim_start_matches("/share ")
+                            .splitn(2, ' ')
+                            .map(|s| s.to_string())
+                            .collect::<Vec<String>>();
+                        self.share_file(args, swarm);
                     }
                     // Sends a message
                     else {
@@ -230,7 +257,17 @@ impl App {
             .current_room()
             .messages
             .iter()
-            .map(|m| Line::from(m.clone()))
+            .map(|m| {
+                Line::from(vec![
+                    ratatui::text::Span::raw("["),
+                    ratatui::text::Span::styled(
+                        m.username.to_string(),
+                        Style::default().fg(Color::Green),
+                    ),
+                    ratatui::text::Span::raw("] "),
+                    ratatui::text::Span::raw(&m.content),
+                ])
+            })
             .collect::<Vec<_>>();
 
         let chat = Paragraph::new(message_lines)

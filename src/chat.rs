@@ -6,7 +6,7 @@ use crate::behaviour::ChatBehaviour;
 pub struct ChatRoom {
     pub name: String,
     pub topic: IdentTopic,
-    pub messages: Vec<String>,
+    pub messages: Vec<ChatMessage>,
 }
 
 impl ChatRoom {
@@ -18,12 +18,19 @@ impl ChatRoom {
         }
     }
 
-    pub fn print_message(&mut self, msg: String) {
+    pub fn print_message(&mut self, msg: ChatMessage) {
         self.messages.push(msg);
     }
 
+    pub fn log(&mut self, msg: String) {
+        self.messages.push(ChatMessage {
+            username: "SYSTEM".into(),
+            content: msg,
+        });
+    }
+
     pub fn send_message(&mut self, msg: ChatMessage, swarm: &mut Swarm<ChatBehaviour>) {
-        self.print_message(format!("{}: {}", msg.username, msg.content));
+        self.print_message(msg.clone());
 
         // Send message to other users
         match serde_cbor::to_vec(&msg) {
@@ -33,17 +40,17 @@ impl ChatRoom {
                     .gossipsub
                     .publish(self.topic.clone(), encoded)
                 {
-                    self.messages.push(format!("PUBLISH ERROR: {}", err));
+                    self.log(format!("PUBLISH ERROR: {}", err));
                 }
             }
             Err(err) => {
-                self.messages.push(format!("CBOR ENCODE ERROR: {}", err));
+                self.log(format!("CBOR ENCODE ERROR: {}", err));
             }
         }
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ChatMessage {
     pub username: String,
     pub content: String,

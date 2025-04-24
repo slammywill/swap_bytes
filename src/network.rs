@@ -69,12 +69,12 @@ pub async fn handle_events(app: &mut App, swarm: &mut Swarm<ChatBehaviour>) -> R
         swarm_event = swarm.select_next_some() => {
             match swarm_event {
                 SwarmEvent::NewListenAddr { address, .. } => {
-                    app.current_room_mut().print_message(format!("Your node is listening on {address}"));
+                    app.current_room_mut().log(format!("Your node is listening on {address}"));
                 }
 
                 SwarmEvent::Behaviour(crate::behaviour::ChatBehaviourEvent::Mdns(mdns::Event::Discovered(list))) => {
                     for (peer_id, addr) in list {
-                        app.current_room_mut().print_message(format!("Discovered peer {peer_id} at {addr}"));
+                        app.current_room_mut().log(format!("Discovered peer {peer_id} at {addr}"));
                         swarm.behaviour_mut().gossipsub.add_explicit_peer(&peer_id);
                         swarm.behaviour_mut().kademlia.add_address(&peer_id, addr);
                     }
@@ -82,7 +82,7 @@ pub async fn handle_events(app: &mut App, swarm: &mut Swarm<ChatBehaviour>) -> R
 
                 SwarmEvent::Behaviour(crate::behaviour::ChatBehaviourEvent::Mdns(mdns::Event::Expired(list))) => {
                     for (peer_id, addr) in list {
-                        app.current_room_mut().print_message(format!("Expired peer {peer_id} at {addr}"));
+                        app.current_room_mut().log(format!("Expired peer {peer_id} at {addr}"));
                         swarm.behaviour_mut().gossipsub.remove_explicit_peer(&peer_id);
                     }
                 }
@@ -94,10 +94,13 @@ pub async fn handle_events(app: &mut App, swarm: &mut Swarm<ChatBehaviour>) -> R
                     if let Some(room) = app.chatrooms.iter_mut().find(|r| &r.topic.hash() == topic) {
                         match serde_cbor::from_slice::<ChatMessage>(&message.data) {
                             Ok(chat_msg) => {
-                                room.print_message(format!("{}: {}", chat_msg.username, chat_msg.content));
+                                room.print_message(ChatMessage {
+                                    username: chat_msg.username,
+                                    content: chat_msg.content,
+                                });
                             }
                             Err(err) => {
-                                room.print_message(format!("CBOR DECODE ERROR: {err}"));
+                                room.log(format!("CBOR DECODE ERROR: {err}"));
                             }
                         }
                     }
@@ -116,25 +119,25 @@ pub async fn handle_events(app: &mut App, swarm: &mut Swarm<ChatBehaviour>) -> R
                             let key_str = std::str::from_utf8(key.as_ref()).unwrap();
 
                             match key_str {
-                                k if k.starts_with("room:") => {
+                                k if k.starts_with("chatroom:") => {
                                     match serde_cbor::from_slice::<String>(&value) {
                                         Ok(room_name) => {
                                             // Only change once as each query result will trigger this section
                                             if let Some(index) = app.chatrooms.iter().position(|r| r.name == room_name) {
                                                 if app.current_room_index != index {
                                                     app.current_room_index = index;
-                                                    app.current_room_mut().print_message(format!("Joined chatroom \"{}\"", room_name));
+                                                    app.current_room_mut().log(format!("Joined chatroom \"{}\"", room_name));
                                                 }
                                             } else {
                                                 let new_room = ChatRoom::new(&room_name);
                                                 swarm.behaviour_mut().gossipsub.subscribe(&new_room.topic).ok();
                                                 app.chatrooms.push(new_room);
                                                 app.current_room_index = app.chatrooms.len() - 1;
-                                                app.current_room_mut().print_message(format!("Joined chatroom \"{}\"", room_name));
+                                                app.current_room_mut().log(format!("Joined chatroom \"{}\"", room_name));
                                             }
                                         }
                                         Err(err) => {
-                                            app.current_room_mut().print_message(format!("DHT DECODE ERROR: {err}"));
+                                            app.current_room_mut().log(format!("DHT DECODE ERROR: {err}"));
                                         }
                                     }
                                 }
@@ -143,7 +146,7 @@ pub async fn handle_events(app: &mut App, swarm: &mut Swarm<ChatBehaviour>) -> R
                                         Ok(id) => {
                                         }
                                         Err(err) => {
-                                            app.current_room_mut().print_message(format!("DHT DECODE ERROR: {err}"));
+                                            app.current_room_mut().log(format!("DHT DECODE ERROR: {err}"));
                                         }
                                     }
                                 }
@@ -153,14 +156,14 @@ pub async fn handle_events(app: &mut App, swarm: &mut Swarm<ChatBehaviour>) -> R
                         }
 
                         kad::QueryResult::GetRecord(Err(kad::GetRecordError::NotFound { key, .. })) => {
-                            app.current_room_mut().print_message(format!(
+                            app.current_room_mut().log(format!(
                                 "Room {:?} not found in DHT.",
                                 std::str::from_utf8(key.as_ref()).unwrap()
                             ));
                         }
 
                         kad::QueryResult::GetRecord(Err(e)) => {
-                            app.current_room_mut().print_message(format!("DHT query error: {e}"));
+                            app.current_room_mut().log(format!("DHT query error: {e}"));
                         }
 
                         _ => {}
