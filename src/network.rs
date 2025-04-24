@@ -16,6 +16,7 @@ use libp2p::{
 };
 use libp2p::{request_response, StreamProtocol};
 
+/// Sets up the swarm using all needed behaviours and starts listening
 pub fn build_swarm(topic: &gossipsub::IdentTopic) -> Result<Swarm<ChatBehaviour>> {
     let mut swarm = SwarmBuilder::with_new_identity()
         .with_tokio()
@@ -54,10 +55,13 @@ pub fn build_swarm(topic: &gossipsub::IdentTopic) -> Result<Swarm<ChatBehaviour>
     Ok(swarm)
 }
 
+/// Handles all of the network events
 pub async fn handle_events(app: &mut App, swarm: &mut Swarm<ChatBehaviour>) -> Result<()> {
     let from_event_stream = app.event_stream.next().fuse();
 
     tokio::select! {
+
+        // Keypress event
         event = from_event_stream => {
             if let Some(Ok(Event::Key(key))) = event {
                 if key.kind == KeyEventKind::Press {
@@ -68,10 +72,12 @@ pub async fn handle_events(app: &mut App, swarm: &mut Swarm<ChatBehaviour>) -> R
 
         swarm_event = swarm.select_next_some() => {
             match swarm_event {
+                // Start listening event
                 SwarmEvent::NewListenAddr { address, .. } => {
                     app.current_room_mut().print_message(format!("Your node is listening on {address}"));
                 }
 
+                // Discover peer event
                 SwarmEvent::Behaviour(crate::behaviour::ChatBehaviourEvent::Mdns(mdns::Event::Discovered(list))) => {
                     for (peer_id, addr) in list {
                         app.current_room_mut().print_message(format!("Discovered peer {peer_id} at {addr}"));
@@ -80,6 +86,7 @@ pub async fn handle_events(app: &mut App, swarm: &mut Swarm<ChatBehaviour>) -> R
                     }
                 }
 
+                // Peer expired event
                 SwarmEvent::Behaviour(crate::behaviour::ChatBehaviourEvent::Mdns(mdns::Event::Expired(list))) => {
                     for (peer_id, addr) in list {
                         app.current_room_mut().print_message(format!("Expired peer {peer_id} at {addr}"));
@@ -87,6 +94,7 @@ pub async fn handle_events(app: &mut App, swarm: &mut Swarm<ChatBehaviour>) -> R
                     }
                 }
 
+                // Message recieved event
                 SwarmEvent::Behaviour(crate::behaviour::ChatBehaviourEvent::Gossipsub(
                     gossipsub::Event::Message { message, .. },
                 )) => {
@@ -103,6 +111,7 @@ pub async fn handle_events(app: &mut App, swarm: &mut Swarm<ChatBehaviour>) -> R
                     }
                 }
 
+                // Kademlia DHT query progress event
                 SwarmEvent::Behaviour(crate::behaviour::ChatBehaviourEvent::Kademlia(
                     kad::Event::OutboundQueryProgressed { result, .. },
                 )) => {
@@ -152,6 +161,7 @@ pub async fn handle_events(app: &mut App, swarm: &mut Swarm<ChatBehaviour>) -> R
 
                         }
 
+                        // Kademlia DHT record not found event
                         kad::QueryResult::GetRecord(Err(kad::GetRecordError::NotFound { key, .. })) => {
                             app.current_room_mut().print_message(format!(
                                 "Room {:?} not found in DHT.",
@@ -159,6 +169,7 @@ pub async fn handle_events(app: &mut App, swarm: &mut Swarm<ChatBehaviour>) -> R
                             ));
                         }
 
+                        // Kademlia DHT get record error
                         kad::QueryResult::GetRecord(Err(e)) => {
                             app.current_room_mut().print_message(format!("DHT query error: {e}"));
                         }

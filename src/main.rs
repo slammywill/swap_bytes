@@ -7,6 +7,7 @@ mod file_sharing;
 use color_eyre::Result;
 use app::App;
 
+/// Runs the application and returns the exit code
 #[tokio::main]
 async fn main() -> Result<()> {
     color_eyre::install()?;

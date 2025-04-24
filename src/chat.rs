@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::behaviour::ChatBehaviour;
 
+/// Represents a chatroom
 pub struct ChatRoom {
     pub name: String,
     pub topic: IdentTopic,
@@ -10,6 +11,7 @@ pub struct ChatRoom {
 }
 
 impl ChatRoom {
+    /// Creates a new chatroom
     pub fn new(name: &str) -> Self {
         Self {
             name: name.to_string(),
@@ -18,10 +20,13 @@ impl ChatRoom {
         }
     }
 
+    /// Pushes a new message to the chatroom
     pub fn print_message(&mut self, msg: String) {
         self.messages.push(msg);
     }
 
+    /// Prints a message to the users console and sends the message out
+    /// for other users to recieve
     pub fn send_message(&mut self, msg: ChatMessage, swarm: &mut Swarm<ChatBehaviour>) {
         self.print_message(format!("{}: {}", msg.username, msg.content));
 
@@ -43,6 +48,7 @@ impl ChatRoom {
     }
 }
 
+/// Represents a message
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub username: String,
