@@ -1,12 +1,18 @@
 use std::time::Duration;
 
-use crate::behaviour::ChatBehaviour;
 use crate::chat::ChatMessage;
 use crate::App;
+use crate::{behaviour::ChatBehaviour, chat::ChatRoom};
 use color_eyre::Result;
 use crossterm::event::{Event, KeyEventKind};
 use futures::{FutureExt, StreamExt};
-use libp2p::{gossipsub, mdns, noise, swarm::SwarmEvent, tcp, yamux, Swarm, SwarmBuilder};
+use libp2p::{
+    gossipsub,
+    kad::{self, store::MemoryStore, Mode},
+    mdns, noise,
+    swarm::SwarmEvent,
+    tcp, yamux, Swarm, SwarmBuilder,
+};
 
 pub fn build_swarm(topic: &gossipsub::IdentTopic) -> Result<Swarm<ChatBehaviour>> {
     let mut swarm = SwarmBuilder::with_new_identity()
@@ -18,21 +24,21 @@ pub fn build_swarm(topic: &gossipsub::IdentTopic) -> Result<Swarm<ChatBehaviour>
         )?
         .with_quic()
         .with_behaviour(|key| {
+            let peer_id = key.public().to_peer_id();
             Ok(ChatBehaviour {
-                mdns: mdns::tokio::Behaviour::new(
-                    mdns::Config::default(),
-                    key.public().to_peer_id(),
-                )?,
+                mdns: mdns::tokio::Behaviour::new(mdns::Config::default(), peer_id)?,
                 gossipsub: gossipsub::Behaviour::new(
                     gossipsub::MessageAuthenticity::Signed(key.clone()),
                     gossipsub::Config::default(),
                 )?,
+                kademlia: kad::Behaviour::new(peer_id, MemoryStore::new(peer_id)),
             })
         })?
         .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(Duration::from_secs(60)))
         .build();
 
     swarm.behaviour_mut().gossipsub.subscribe(topic)?;
+    swarm.behaviour_mut().kademlia.set_mode(Some(Mode::Server));
     swarm.listen_on("/ip4/0.0.0.0/tcp/0".parse()?)?;
     swarm.listen_on("/ip4/0.0.0.0/udp/0/quic-v1".parse()?)?;
 
@@ -61,6 +67,7 @@ pub async fn handle_events(app: &mut App, swarm: &mut Swarm<ChatBehaviour>) -> R
                     for (peer_id, addr) in list {
                         app.current_room_mut().print_message(format!("Discovered peer {peer_id} at {addr}"));
                         swarm.behaviour_mut().gossipsub.add_explicit_peer(&peer_id);
+                        swarm.behaviour_mut().kademlia.add_address(&peer_id, addr);
                     }
                 }
 
@@ -74,13 +81,62 @@ pub async fn handle_events(app: &mut App, swarm: &mut Swarm<ChatBehaviour>) -> R
                 SwarmEvent::Behaviour(crate::behaviour::ChatBehaviourEvent::Gossipsub(
                     gossipsub::Event::Message { message, .. },
                 )) => {
-                match serde_cbor::from_slice::<ChatMessage>(&message.data) {
-                        Ok(chat_msg) => {
-                            app.current_room_mut().print_message(format!("{}: {}", chat_msg.username, chat_msg.content));
+                    let topic = &message.topic;
+                    if let Some(room) = app.chatrooms.iter_mut().find(|r| &r.topic.hash() == topic) {
+                        match serde_cbor::from_slice::<ChatMessage>(&message.data) {
+                            Ok(chat_msg) => {
+                                room.print_message(format!("{}: {}", chat_msg.username, chat_msg.content));
+                            }
+                            Err(err) => {
+                                room.print_message(format!("CBOR DECODE ERROR: {err}"));
+                            }
                         }
-                        Err(err) => {
-                            app.current_room_mut().print_message(format!("CBOR DECODE ERROR: {err}"));
+                    }
+                }
+
+                SwarmEvent::Behaviour(crate::behaviour::ChatBehaviourEvent::Kademlia(
+                    kad::Event::OutboundQueryProgressed { result, .. },
+                )) => {
+                    match result {
+                        kad::QueryResult::GetRecord(Ok(
+                            kad::GetRecordOk::FoundRecord(kad::PeerRecord {
+                                record: kad::Record { key, value, .. },
+                                ..
+                            }),
+                        )) => {
+                            match serde_cbor::from_slice::<String>(&value) {
+                                Ok(room_name) => {
+                                    if let Some(index) = app.chatrooms.iter().position(|r| r.name == room_name) {
+                                        if app.current_room_index != index {
+                                            app.current_room_index = index;
+                                            app.current_room_mut().print_message(format!("Joined chatroom \"{}\"", room_name));
+                                        }
+                                    } else {
+                                        let new_room = ChatRoom::new(&room_name);
+                                        swarm.behaviour_mut().gossipsub.subscribe(&new_room.topic).ok();
+                                        app.chatrooms.push(new_room);
+                                        app.current_room_index = app.chatrooms.len() - 1;
+                                        app.current_room_mut().print_message(format!("Joined chatroom \"{}\"", room_name));
+                                    }
+                                }
+                                Err(err) => {
+                                    app.current_room_mut().print_message(format!("DHT DECODE ERROR: {err}"));
+                                }
+                            }
                         }
+
+                        kad::QueryResult::GetRecord(Err(kad::GetRecordError::NotFound { key, .. })) => {
+                            app.current_room_mut().print_message(format!(
+                                "Room {:?} not found in DHT.",
+                                std::str::from_utf8(key.as_ref()).unwrap()
+                            ));
+                        }
+
+                        kad::QueryResult::GetRecord(Err(e)) => {
+                            app.current_room_mut().print_message(format!("DHT query error: {e}"));
+                        }
+
+                        _ => {}
                     }
                 }
 

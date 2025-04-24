@@ -3,7 +3,8 @@ use crate::network::build_swarm;
 use crate::{behaviour::ChatBehaviour, network::handle_events};
 use color_eyre::Result;
 use crossterm::event::{EventStream, KeyCode, KeyEvent, KeyModifiers};
-use libp2p::{gossipsub, Swarm};
+use libp2p::kad::{Record, RecordKey};
+use libp2p::Swarm;
 use ratatui::{
     layout::{Constraint::*, Direction, Layout},
     style::{Color, Style},
@@ -42,6 +43,56 @@ impl App {
         &mut self.chatrooms[self.current_room_index]
     }
 
+    pub fn join_room(&mut self, room: String, swarm: &mut Swarm<ChatBehaviour>) {
+        if let Some(room_index) = self.chatrooms.iter().position(|r| r.name == room) {
+            self.current_room_index = room_index;
+        } else {
+            let key = RecordKey::new(&format!("chatroom:{room}"));
+            swarm.behaviour_mut().kademlia.get_record(key);
+        }
+    }
+
+    pub fn create_room(&mut self, room: String, swarm: &mut Swarm<ChatBehaviour>) {
+        if self.chatrooms.iter().any(|r| r.name == room) {
+            self.current_room_mut().print_message(format!(
+                "Room \"{room}\" already exists. Use \"/join {room}\" to switch to it."
+            ));
+            return;
+        }
+
+        let new_room = ChatRoom::new(&room);
+        swarm
+            .behaviour_mut()
+            .gossipsub
+            .subscribe(&new_room.topic)
+            .ok();
+
+        self.chatrooms.push(new_room);
+        self.current_room_index = self.chatrooms.len() - 1;
+        self.join_room(room, swarm);
+
+        let key = RecordKey::new(&format!("chatroom:{}", self.current_room().name));
+        let value = serde_cbor::to_vec(&self.current_room().name).unwrap_or_else(|_| vec![]);
+        let record = Record {
+            key,
+            value,
+            publisher: None,
+            expires: None,
+        };
+
+        if let Err(e) = swarm
+            .behaviour_mut()
+            .kademlia
+            .put_record(record, libp2p::kad::Quorum::One)
+        {
+            self.current_room_mut()
+                .print_message(format!("Failed to publish room to DHT: {e}"));
+        } else {
+            self.current_room_mut()
+                .print_message("Room published to DHT!".into());
+        }
+    }
+
     pub async fn run(mut self, mut terminal: DefaultTerminal) -> Result<()> {
         let mut swarm = build_swarm(&self.current_room().topic)?;
         self.running = true;
@@ -56,21 +107,44 @@ impl App {
     pub fn on_key_event(&mut self, key: KeyEvent, swarm: &mut Swarm<ChatBehaviour>) {
         match (key.modifiers, key.code) {
             (_, KeyCode::Enter) => {
-                let mut username = String::from("User");
                 // Sets the user's username if they do not have one
                 if self.username.is_none() {
                     if !self.input.trim().is_empty() {
-                        self.username = Some(self.input.drain(..).collect::<String>());
-                        username = self.username.clone().unwrap_or_else(|| "User".to_string());
+                        self.username =
+                            Some(self.input.drain(..).collect::<String>().trim().to_string());
+                        let username = self.username.clone().unwrap_or_else(|| "User".to_string());
                         self.current_room_mut()
                             .print_message(format!("Welcome, {}!", username));
                     }
-
-                // Sends a message
                 } else if !self.input.trim().is_empty() {
-                    let content = self.input.drain(..).collect::<String>();
-                    let msg = ChatMessage { username, content };
-                    self.current_room_mut().send_message(msg, swarm);
+                    let username = self.username.clone().unwrap_or_else(|| "User".to_string());
+
+                    // Create a new chatroom
+                    if self.input.starts_with("/create ") {
+                        let room_name = self
+                            .input
+                            .drain(..)
+                            .collect::<String>()
+                            .trim_start_matches("/create ")
+                            .to_string();
+                        self.create_room(room_name, swarm);
+                    }
+                    // Join a chatroom
+                    else if self.input.starts_with("/join ") {
+                        let room_name = self
+                            .input
+                            .drain(..)
+                            .collect::<String>()
+                            .trim_start_matches("/join ")
+                            .to_string();
+                        self.join_room(room_name, swarm);
+                    }
+                    // Sends a message
+                    else {
+                        let content = self.input.drain(..).collect::<String>().trim().to_string();
+                        let msg = ChatMessage { username, content };
+                        self.current_room_mut().send_message(msg, swarm);
+                    }
                 }
             }
 
@@ -160,7 +234,20 @@ impl App {
         frame.render_widget(input, left_column_chunks[1]);
 
         // Chat rooms
-        let rooms = Paragraph::new(String::from("Public")).block(
+        let rooms_lines = self
+            .chatrooms
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                if i == self.current_room_index {
+                    Line::styled(r.name.clone(), Style::default().fg(Color::Cyan))
+                } else {
+                    Line::from(r.name.clone())
+                }
+            })
+            .collect::<Vec<_>>();
+
+        let rooms = Paragraph::new(rooms_lines).block(
             Block::default()
                 .title("Chatrooms")
                 .title_style(Style::default().fg(Color::Magenta))
