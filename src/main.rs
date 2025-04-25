@@ -2,7 +2,6 @@ mod app;
 mod chat;
 mod behaviour;
 mod network;
-mod file_sharing;
 
 use color_eyre::Result;
 use app::App;

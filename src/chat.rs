@@ -57,7 +57,7 @@ impl ChatRoom {
 }
 
 /// Represents a chat message
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, Eq, PartialEq)]
 pub struct ChatMessage {
     pub username: String,
     pub content: String,
