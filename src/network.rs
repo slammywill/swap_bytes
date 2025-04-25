@@ -1,11 +1,13 @@
 use std::time::Duration;
 
 use crate::chat::ChatMessage;
+use crate::file_sharing::{FileRequest, FileResponse, ReqResBehaviourEvent};
 use crate::App;
 use crate::{behaviour::ChatBehaviour, chat::ChatRoom};
 use color_eyre::Result;
 use crossterm::event::{Event, KeyEventKind};
 use futures::{FutureExt, StreamExt};
+use libp2p::kad::{Record, RecordKey};
 use libp2p::request_response::ProtocolSupport;
 use libp2p::{
     gossipsub,
@@ -14,7 +16,9 @@ use libp2p::{
     swarm::SwarmEvent,
     tcp, yamux, Swarm, SwarmBuilder,
 };
-use libp2p::{request_response, StreamProtocol};
+use libp2p::{request_response, PeerId, StreamProtocol};
+use tokio::fs::File;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Sets up the swarm using all needed behaviours and starts listening
 pub fn build_swarm(topic: &gossipsub::IdentTopic) -> Result<Swarm<ChatBehaviour>> {
@@ -126,23 +130,33 @@ pub async fn handle_events(app: &mut App, swarm: &mut Swarm<ChatBehaviour>) -> R
                             }),
                         )) => {
                             let key_str = std::str::from_utf8(key.as_ref()).unwrap();
-
                             match key_str {
+                                // Record is for a chatroom
                                 k if k.starts_with("chatroom:") => {
                                     match serde_cbor::from_slice::<String>(&value) {
                                         Ok(room_name) => {
-                                            // Only change once as each query result will trigger this section
-                                            if let Some(index) = app.chatrooms.iter().position(|r| r.name == room_name) {
-                                                if app.current_room_index != index {
-                                                    app.current_room_index = index;
+                                            // If trying to create a room that exists, tell user
+                                            if app.pending_new_chatroom.is_some() {
+                                                app.current_room_mut().log(format!(
+                                                    "Room \"{room_name}\" already exists. Use \"/join {room_name}\" to switch to it."
+                                                ));
+                                                app.pending_new_chatroom = None;
+
+                                            // Join chatroom on /join command
+                                            } else {
+                                                // Only change once as each query result will trigger this section
+                                                if let Some(index) = app.chatrooms.iter().position(|r| r.name == room_name) {
+                                                    if app.current_room_index != index {
+                                                        app.current_room_index = index;
+                                                        app.current_room_mut().log(format!("Joined chatroom \"{}\"", room_name));
+                                                    }
+                                                } else {
+                                                    let new_room = ChatRoom::new(&room_name);
+                                                    swarm.behaviour_mut().gossipsub.subscribe(&new_room.topic).ok();
+                                                    app.chatrooms.push(new_room);
+                                                    app.current_room_index = app.chatrooms.len() - 1;
                                                     app.current_room_mut().log(format!("Joined chatroom \"{}\"", room_name));
                                                 }
-                                            } else {
-                                                let new_room = ChatRoom::new(&room_name);
-                                                swarm.behaviour_mut().gossipsub.subscribe(&new_room.topic).ok();
-                                                app.chatrooms.push(new_room);
-                                                app.current_room_index = app.chatrooms.len() - 1;
-                                                app.current_room_mut().log(format!("Joined chatroom \"{}\"", room_name));
                                             }
                                         }
                                         Err(err) => {
@@ -150,10 +164,28 @@ pub async fn handle_events(app: &mut App, swarm: &mut Swarm<ChatBehaviour>) -> R
                                         }
                                     }
                                 }
-                                k if k.starts_with("id:") => {
-                                    match serde_cbor::from_slice::<String>(&value) {
-                                        Ok(id) => {
-                                        }
+                                // Record is for a username:peer_id
+                                k if k.starts_with("username:") => {
+                                    match serde_cbor::from_slice::<Vec<u8>>(&value) {
+                                        Ok(peer_id_bytes) => match PeerId::from_bytes(&peer_id_bytes) {
+                                            Ok(peer_id) => {
+                                                if let Some((target_username, filename)) = &app.pending_file_request.clone() {
+                                                    let expected_key = format!("username:{}", target_username);
+                                                    if expected_key == key_str {
+                                                        swarm.behaviour_mut().request_response.send_request(
+                                                            &peer_id,
+                                                            FileRequest(filename.to_string()),
+                                                        );
+                                                        app.current_room_mut().log(format!(
+                                                        "File request for \"{filename}\" sent to {target_username} ({peer_id})"
+                                                    ));
+                                                    }
+                                                }
+                                            }
+                                            Err(err) => {
+                                                app.current_room_mut().log(format!("Invalid PeerId in DHT: {err}"));
+                                            }
+                                        },
                                         Err(err) => {
                                             app.current_room_mut().log(format!("DHT DECODE ERROR: {err}"));
                                         }
@@ -166,10 +198,54 @@ pub async fn handle_events(app: &mut App, swarm: &mut Swarm<ChatBehaviour>) -> R
 
                         // Kademlia DHT record not found event
                         kad::QueryResult::GetRecord(Err(kad::GetRecordError::NotFound { key, .. })) => {
-                            app.current_room_mut().log(format!(
-                                "Room {:?} not found in DHT.",
-                                std::str::from_utf8(key.as_ref()).unwrap()
-                            ));
+                            let key_str = std::str::from_utf8(key.as_ref()).unwrap_or("");
+
+
+                            // Check record is about a chatroom
+                            if let Some(room_name) = key_str.strip_prefix("chatroom:") {
+                                // Create new chatroom
+                                if app.pending_new_chatroom.as_deref() == Some(room_name) {
+                                    let new_room = ChatRoom::new(room_name);
+                                    swarm
+                                        .behaviour_mut()
+                                        .gossipsub
+                                        .subscribe(&new_room.topic)
+                                        .ok();
+
+                                    app.chatrooms.push(new_room);
+
+                                    let key = RecordKey::new(&format!("chatroom:{}", room_name));
+                                    let value = serde_cbor::to_vec(&room_name).unwrap_or_default();
+                                    let record = Record {
+                                        key,
+                                        value,
+                                        publisher: None,
+                                        expires: None,
+                                    };
+
+                                    if let Err(e) = swarm
+                                        .behaviour_mut()
+                                        .kademlia
+                                        .put_record(record, libp2p::kad::Quorum::One)
+                                    {
+                                        app.current_room_mut()
+                                            .log(format!("Failed to publish room to DHT: {e}"));
+                                    } else {
+                                        app.current_room_mut().log("Room published to DHT!".into());
+                                    }
+                                    app.pending_new_chatroom = None;
+
+                                // Join chatroom error
+                                } else {
+                                    app.current_room_mut().log(format!(
+                                        "Room {room_name} not found in DHT."));
+                                }
+                            }
+
+                            // Check if record is for a username
+                            else if let Some(username) = key_str.strip_prefix("username:") {
+                                app.current_room_mut().log(format!("No user found with username {username}"));
+                            }
                         }
 
                         // Kademlia DHT get record error
@@ -181,11 +257,59 @@ pub async fn handle_events(app: &mut App, swarm: &mut Swarm<ChatBehaviour>) -> R
                     }
                 }
 
+                SwarmEvent::Behaviour(crate::behaviour::ChatBehaviourEvent::RequestResponse(
+                    request_response::Event::Message { message, .. },
+                )) => match message {
+                    // Recieved message request
+                    request_response::Message::Request {
+                        request, channel, ..
+                    } => {
+                        let filename = request.0;
+                        app.current_room_mut().log(format!("File request recieved for file \"{}\"", filename));
+                        let file_bytes = match File::open(filename).await {
+                            Ok(mut file) => {
+                                let mut buffer = Vec::new();
+                                file.read_to_end(&mut buffer).await?;
+                                buffer
+                            }
+                            Err(_) => vec![],
+                        };
+                        swarm.behaviour_mut().request_response.send_response(channel, FileResponse(file_bytes)).unwrap();
+
+                    }
+                    // Recieved message response
+                    request_response::Message::Response {
+                        response, ..
+                    } => {
+                        let FileResponse(file_bytes) = response;
+                        if let Some((_, filename)) = &app.pending_file_request {
+                            let save_path = format!("downloads/{}", filename);
+                            if let Err(e) = tokio::fs::create_dir_all("downloads").await {
+                                app.current_room_mut().log(format!("Failed to create downloads directory: {}", e));
+                                return Ok(());
+                            }
+
+                            match File::create(&save_path).await {
+                                Ok(mut file) => {
+                                    if let Err(e) = file.write_all(&file_bytes).await {
+                                        app.current_room_mut().log(format!("Failed to write file: {e}"));
+                                    } else {
+                                        app.current_room_mut().log(format!("File saved to {save_path}"));
+                                    }
+                                }
+                                Err(e) => {
+                                    app.current_room_mut().log(format!("Failed to create file: {e}"));
+                                }
+                            }
+                            app.pending_file_request = None;
+                        }
+                    }
+                }
                 _ => {}
             }
         }
 
-        _ = tokio::time::sleep(tokio::time::Duration::from_millis(100)) => {}
+            _ = tokio::time::sleep(tokio::time::Duration::from_millis(100)) => {}
     }
 
     Ok(())

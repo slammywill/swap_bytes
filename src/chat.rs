@@ -20,10 +20,12 @@ impl ChatRoom {
         }
     }
 
+    /// Pushes a new message locally to the chatroom
     pub fn print_message(&mut self, msg: ChatMessage) {
         self.messages.push(msg);
     }
 
+    /// Logs a system message
     pub fn log(&mut self, msg: String) {
         self.messages.push(ChatMessage {
             username: "SYSTEM".into(),
@@ -31,6 +33,8 @@ impl ChatRoom {
         });
     }
 
+    /// Prints a message to the users chatroom and sends the message out for other
+    /// users to recieve
     pub fn send_message(&mut self, msg: ChatMessage, swarm: &mut Swarm<ChatBehaviour>) {
         self.print_message(msg.clone());
 
@@ -52,6 +56,7 @@ impl ChatRoom {
     }
 }
 
+/// Represents a chat message
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ChatMessage {
     pub username: String,

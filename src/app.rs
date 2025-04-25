@@ -21,6 +21,8 @@ pub struct App {
     pub username: Option<String>,
     pub chatrooms: Vec<ChatRoom>,
     pub current_room_index: usize,
+    pub pending_new_chatroom: Option<String>,
+    pub pending_file_request: Option<(String, String)>, // username, filename
 }
 
 impl App {
@@ -34,6 +36,8 @@ impl App {
             chatrooms: vec![default_room],
             current_room_index: 0,
             username: None,
+            pending_new_chatroom: None,
+            pending_file_request: None,
         }
     }
 
@@ -53,6 +57,8 @@ impl App {
         peer_str[(len - 4)..].to_string()
     }
 
+    /// Takes in the current text input and sets the user's username
+    /// Creates a record of peer_id:username and puts it in the Kademlia DHT
     pub fn set_username(&mut self, swarm: &mut Swarm<ChatBehaviour>) {
         if !self.input.trim().is_empty() {
             let base = self.input.drain(..).collect::<String>().trim().to_string();
@@ -63,8 +69,8 @@ impl App {
             self.current_room_mut()
                 .log(format!("Welcome, {}!", full_username));
 
-            let key = RecordKey::new(&format!("id:{}", swarm.local_peer_id()));
-            let value = serde_cbor::to_vec(&full_username).unwrap();
+            let key = RecordKey::new(&format!("username:{}", full_username));
+            let value = serde_cbor::to_vec(&swarm.local_peer_id().to_bytes()).unwrap();
             let record = Record {
                 key,
                 value,
@@ -101,48 +107,25 @@ impl App {
             self.current_room_mut().log(format!(
                 "Room \"{room}\" already exists. Use \"/join {room}\" to switch to it."
             ));
-            return;
-        }
-
-        let new_room = ChatRoom::new(&room);
-        swarm
-            .behaviour_mut()
-            .gossipsub
-            .subscribe(&new_room.topic)
-            .ok();
-
-        self.chatrooms.push(new_room);
-        self.current_room_index = self.chatrooms.len() - 1;
-        self.join_room(room, swarm);
-
-        let key = RecordKey::new(&format!("chatroom:{}", self.current_room().name));
-        let value = serde_cbor::to_vec(&self.current_room().name).unwrap_or_else(|_| vec![]);
-        let record = Record {
-            key,
-            value,
-            publisher: None,
-            expires: None,
-        };
-
-        if let Err(e) = swarm
-            .behaviour_mut()
-            .kademlia
-            .put_record(record, libp2p::kad::Quorum::One)
-        {
-            self.current_room_mut()
-                .log(format!("Failed to publish room to DHT: {e}"));
         } else {
-            self.current_room_mut().log("Room published to DHT!".into());
+            self.pending_new_chatroom = Some(room.clone());
+            let key = RecordKey::new(&format!("chatroom:{room}"));
+            swarm.behaviour_mut().kademlia.get_record(key);
         }
     }
 
-    pub fn share_file(&mut self, args: Vec<String>, swarm: &mut Swarm<ChatBehaviour>) {
+    /// Checks that the command is properly formatted and then requests the username from DHT
+    /// to ensure it exists, after which the network code will attempt to send the file.
+    pub fn request_file(&mut self, args: Vec<String>, swarm: &mut Swarm<ChatBehaviour>) {
         if args.len() != 2 {
-            self.current_room_mut().log("Command must be in format \"/share <username> <filename>\"".into());
-            return
+            self.current_room_mut()
+                .log("Command must be in format \"/request <username> <filename>\"".into());
+            return;
         }
-        // Check for username
-        // Send file
+
+        self.pending_file_request = Some((args[0].clone(), args[1].clone()));
+        let key = RecordKey::new(&format!("username:{}", &args[0]));
+        swarm.behaviour_mut().kademlia.get_record(key);
     }
 
     pub async fn run(mut self, mut terminal: DefaultTerminal) -> Result<()> {
@@ -160,49 +143,7 @@ impl App {
     pub fn on_key_event(&mut self, key: KeyEvent, swarm: &mut Swarm<ChatBehaviour>) {
         match (key.modifiers, key.code) {
             (_, KeyCode::Enter) => {
-                // Sets the user's username if they do not have one
-                if self.username.is_none() {
-                    self.set_username(swarm);
-                } else if !self.input.trim().is_empty() {
-                    let username = self.username.clone().unwrap_or_else(|| "User".to_string());
-
-                    // Create a new chatroom
-                    if self.input.starts_with("/create ") {
-                        let room_name = self
-                            .input
-                            .drain(..)
-                            .collect::<String>()
-                            .trim_start_matches("/create ")
-                            .to_string();
-                        self.create_room(room_name, swarm);
-                    }
-                    // Join a chatroom
-                    else if self.input.starts_with("/join ") {
-                        let room_name = self
-                            .input
-                            .drain(..)
-                            .collect::<String>()
-                            .trim_start_matches("/join ")
-                            .to_string();
-                        self.join_room(room_name, swarm);
-                    } else if self.input.starts_with("/share ") {
-                        let args = self
-                            .input
-                            .drain(..)
-                            .collect::<String>()
-                            .trim_start_matches("/share ")
-                            .splitn(2, ' ')
-                            .map(|s| s.to_string())
-                            .collect::<Vec<String>>();
-                        self.share_file(args, swarm);
-                    }
-                    // Sends a message
-                    else {
-                        let content = self.input.drain(..).collect::<String>().trim().to_string();
-                        let msg = ChatMessage { username, content };
-                        self.current_room_mut().send_message(msg, swarm);
-                    }
-                }
+                self.handle_command(swarm);
             }
 
             (_, KeyCode::Backspace) => {
@@ -230,7 +171,7 @@ impl App {
             let username = self.username.clone().unwrap_or_else(|| "User".to_string());
 
             // Create a new chatroom
-            if self.input.starts_with("/create ") {
+            if self.input.starts_with("/create") {
                 let room_name = self
                     .input
                     .drain(..)
@@ -240,7 +181,7 @@ impl App {
                 self.create_room(room_name, swarm);
             }
             // Join a chatroom
-            else if self.input.starts_with("/join ") {
+            else if self.input.starts_with("/join") {
                 let room_name = self
                     .input
                     .drain(..)
@@ -248,6 +189,18 @@ impl App {
                     .trim_start_matches("/join ")
                     .to_string();
                 self.join_room(room_name, swarm);
+            }
+            // Request a file
+            else if self.input.starts_with("/request") {
+                let args = self
+                    .input
+                    .drain(..)
+                    .collect::<String>()
+                    .trim_start_matches("/request ")
+                    .split(" ")
+                    .map(|r| r.to_string())
+                    .collect::<Vec<String>>();
+                self.request_file(args, swarm);
             }
             // Sends a message
             else {
