@@ -28,7 +28,7 @@ It is reccommended to have at least two users/instances running the application 
 **Send File:** Once another user has requested a file from you, you can send that file using: `/send`. If you do not want to send the file, you can deny the request with `/deny`.
 
 ## Network Properties
-The current application will only work over a local network, however a bootstrapping network can easily be added. To do so, simply fill out the BOOTSTRAP_ADDR and BOOTSTRAP_PEER_ID const's with the details of your bootstrapping node. Once this has been done peer discovery and interaction should be possible through the application's usage of peer detail sharing with a Kademlia DHT.
+The current application will only work over a local network, however a bootstrapping network can easily be added. To do so, simply fill out the BOOTSTRAP_ADDR and BOOTSTRAP_PEER_ID const's  in `network.rs` with the details of your bootstrapping node. Once this has been done peer discovery and interaction should be possible through the application's usage of peer detail sharing with a Kademlia DHT.
 
 ### Author
 Sam Willems 2025
