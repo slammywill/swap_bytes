@@ -18,7 +18,7 @@ use libp2p::{
 use libp2p::{request_response, Multiaddr, PeerId, StreamProtocol};
 use std::time::Duration;
 use tokio::fs::File;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 const BOOTSTRAP_ADDR: &str = "";
 const BOOTSTRAP_PEER_ID: &str = "";
@@ -221,7 +221,7 @@ pub fn handle_kad_username_entry_found(
                 // Send file request
                 if let Some((target_username, filename)) = &app.pending_file_request.clone() {
                     let expected_key = format!("username:{target_username}");
-                    if expected_key == key_str {
+                    if expected_key == key_str && !app.file_request_sent {
                         swarm
                             .behaviour_mut()
                             .file_request_response
@@ -229,6 +229,7 @@ pub fn handle_kad_username_entry_found(
                         app.current_room_mut().log(format!(
                             "File request for \"{filename}\" sent to {target_username} ({peer_id})"
                         ));
+                        app.file_request_sent = true;
                     }
                 }
 
@@ -295,7 +296,7 @@ pub fn handle_kad_entry_not_found(app: &mut App, swarm: &mut Swarm<ChatBehaviour
             // Join chatroom error
         } else {
             app.current_room_mut()
-                .log(format!("Room {room_name} not found in DHT."));
+                .log(format!("Room \"{room_name}\" not found in DHT."));
         }
     }
     // Check if record is for a username
@@ -305,41 +306,37 @@ pub fn handle_kad_entry_not_found(app: &mut App, swarm: &mut Swarm<ChatBehaviour
     }
 }
 
+/// Handle file request event
 pub async fn handle_file_request(
     app: &mut App,
-    swarm: &mut Swarm<ChatBehaviour>,
     request: FileRequest,
     channel: request_response::ResponseChannel<FileResponse>,
 ) -> Result<()> {
     let filename = request.0;
     app.current_room_mut()
         .log(format!("File request recieved for file \"{}\"", filename));
-    let file_bytes = match File::open(filename).await {
-        Ok(mut file) => {
-            let mut buffer = Vec::new();
-            file.read_to_end(&mut buffer).await?;
-            buffer
-        }
-        Err(_) => vec![],
-    };
-    swarm
-        .behaviour_mut()
-        .file_request_response
-        .send_response(channel, FileResponse(file_bytes))
-        .unwrap();
+    app.current_room_mut()
+        .log("To accept and send the file use: \"/send\"".into());
+    app.file_requested = Some((filename, channel));
     Ok(())
 }
 
-pub async fn handle_file_response(
-    app: &mut App,
-    response: FileResponse,
-) -> Result<()> {
+/// Handle file response event
+pub async fn handle_file_response(app: &mut App, response: FileResponse) -> Result<()> {
     let FileResponse(file_bytes) = response;
-    if let Some((_, filename)) = &app.pending_file_request {
+    if let Some((_, filename)) = &app.pending_file_request.take() {
         let save_path = format!("downloads/{}", filename);
         if let Err(e) = tokio::fs::create_dir_all("downloads").await {
             app.current_room_mut()
                 .log(format!("Failed to create downloads directory: {}", e));
+            return Ok(());
+        }
+
+        if file_bytes.is_empty() {
+            app.current_room_mut().log(format!(
+                "File response is empty. The file \"{}\" likely does not exist",
+                filename.clone()
+            ));
             return Ok(());
         }
 
@@ -358,7 +355,6 @@ pub async fn handle_file_response(
                     .log(format!("Failed to create file: {e}"));
             }
         }
-        app.pending_file_request = None;
     }
     Ok(())
 }
@@ -373,7 +369,7 @@ pub async fn handle_events(app: &mut App, swarm: &mut Swarm<ChatBehaviour>) -> R
     event = from_event_stream => {
         if let Some(Ok(Event::Key(key))) = event {
             if key.kind == KeyEventKind::Press {
-                app.on_key_event(key, swarm);
+                app.on_key_event(key, swarm).await;
             }
         }
     }
@@ -409,7 +405,7 @@ pub async fn handle_events(app: &mut App, swarm: &mut Swarm<ChatBehaviour>) -> R
                     request_response::Message::Request {
                         request, channel, ..
                     } => {
-                        let _ = handle_file_request(app, swarm, request, channel).await;
+                        let _ = handle_file_request(app, request, channel).await;
                     }
                     // Recieved message response
                     request_response::Message::Response {

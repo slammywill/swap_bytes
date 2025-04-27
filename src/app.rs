@@ -1,10 +1,11 @@
+use crate::behaviour::FileResponse;
 use crate::chat::{ChatMessage, ChatRoom};
 use crate::network::build_swarm;
 use crate::{behaviour::ChatBehaviour, network::handle_events};
 use color_eyre::Result;
 use crossterm::event::{EventStream, KeyCode, KeyEvent, KeyModifiers};
 use libp2p::kad::{Record, RecordKey};
-use libp2p::{PeerId, Swarm};
+use libp2p::{request_response, PeerId, Swarm};
 use ratatui::{
     layout::{Constraint::*, Direction, Layout},
     style::{Color, Style},
@@ -12,6 +13,8 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Paragraph},
     DefaultTerminal, Frame,
 };
+use tokio::fs::File;
+use tokio::io::AsyncReadExt;
 
 /// The App class that handles the running of the program
 pub struct App {
@@ -22,8 +25,11 @@ pub struct App {
     pub chatrooms: Vec<ChatRoom>,
     pub current_room_index: usize,
     pub pending_new_chatroom: Option<String>,
-    pub pending_file_request: Option<(String, String)>, // username, filename
-    pub pending_dm: Option<(String, ChatMessage)>,      // to_username, message
+    pub pending_dm: Option<(String, ChatMessage)>, // to_username, message
+    pub pending_file_request: Option<(String, String)>, // username, filename -> You have requested a file
+    pub file_request_sent: bool,
+    pub file_requested: Option<(String, request_response::ResponseChannel<FileResponse>)>, // filename, channel -> Another user has
+                                                                                           // requested a file from you
 }
 
 impl App {
@@ -39,7 +45,9 @@ impl App {
             username: None,
             pending_new_chatroom: None,
             pending_file_request: None,
+            file_request_sent: false,
             pending_dm: None,
+            file_requested: None,
         }
     }
 
@@ -145,6 +153,7 @@ impl App {
             return;
         }
 
+        self.file_request_sent = false;
         self.pending_file_request = Some((args[0].clone(), args[1].clone()));
         let key = RecordKey::new(&format!("username:{}", &args[0]));
         swarm.behaviour_mut().kademlia.get_record(key);
@@ -171,6 +180,43 @@ impl App {
         }
     }
 
+    pub async fn send_file(&mut self, swarm: &mut Swarm<ChatBehaviour>) -> Result<()> {
+        let Some((filename, channel)) = self.file_requested.take() else {
+            self.current_room_mut()
+                .log("No pending file request".into());
+            return Ok(());
+        };
+
+        let file_bytes = match File::open(&filename).await {
+            Ok(mut file) => {
+                let mut buffer = Vec::new();
+                match file.read_to_end(&mut buffer).await {
+                    Ok(_) => {
+                        self.current_room_mut().log("File sent".into());
+                        buffer
+                    }
+                    Err(e) => {
+                        self.current_room_mut()
+                            .log(format!("Failed to read file \"{filename}\": {e}"));
+                        vec![]
+                    }
+                }
+            }
+            Err(_) => {
+                self.current_room_mut()
+                    .log(format!("Cannot find file \"{filename}\""));
+                vec![]
+            }
+        };
+        swarm
+            .behaviour_mut()
+            .file_request_response
+            .send_response(channel, FileResponse(file_bytes))
+            .unwrap();
+
+        Ok(())
+    }
+
     /// Loops to draw the UI and handle events
     pub async fn run(mut self, mut terminal: DefaultTerminal) -> Result<()> {
         let mut swarm = build_swarm(&self.current_room().topic)?;
@@ -184,10 +230,10 @@ impl App {
     }
 
     /// Handles user key inputs.
-    pub fn on_key_event(&mut self, key: KeyEvent, swarm: &mut Swarm<ChatBehaviour>) {
+    pub async fn on_key_event(&mut self, key: KeyEvent, swarm: &mut Swarm<ChatBehaviour>) {
         match (key.modifiers, key.code) {
             (_, KeyCode::Enter) => {
-                self.handle_command(swarm);
+                let _ = self.handle_command(swarm).await;
             }
 
             (_, KeyCode::Backspace) => {
@@ -207,7 +253,7 @@ impl App {
     }
 
     /// Handles commands that the user submits.
-    pub fn handle_command(&mut self, swarm: &mut Swarm<ChatBehaviour>) {
+    pub async fn handle_command(&mut self, swarm: &mut Swarm<ChatBehaviour>) {
         // Sets the user's username if they do not have one
         if self.username.is_none() {
             self.set_username(swarm);
@@ -225,13 +271,27 @@ impl App {
                 self.request_file(swarm);
             }
             // Send a direct message to another user
-            else if self.input.starts_with("/dm ") {
+            else if self.input.starts_with("/dm") {
                 self.send_direct_message(swarm);
+            }
+            // Send a requested file
+            else if self.input.starts_with("/send") {
+                let _ = self.send_file(swarm).await;
+                self.input = "".into();
+            }
+            // Remove file request
+            else if self.input.starts_with("/deny") {
+                self.input = "".into();
+                self.file_requested = None;
+                self.current_room_mut().log("File request denied".into());
             }
             // Sends a message
             else {
                 let content = self.input.drain(..).collect::<String>().trim().to_string();
-                let msg = ChatMessage { username: self.username.clone().unwrap(), content };
+                let msg = ChatMessage {
+                    username: self.username.clone().unwrap(),
+                    content,
+                };
                 self.current_room_mut().send_message(msg, swarm);
             }
         }
@@ -262,7 +322,7 @@ impl App {
         // Split horizontally: left for chat+input, right for chatrooms
         let horizontal_chunks = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Percentage(75), Percentage(25)])
+            .constraints([Percentage(80), Percentage(20)])
             .split(frame.area());
 
         // Split the left column vertically: chat above, input below
